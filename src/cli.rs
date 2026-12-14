@@ -40,8 +40,8 @@ EXAMPLES:
     about = "iadl - The Internet Archive Downloader",
     long_about = "iadl - The Internet Archive Downloader\n\n\
         Downloads from archive.org as fast as your link allows: asks the metadata API which \
-        storage nodes hold the item, speed-tests them, and hands the winner to aria2c with \
-        multiple connections per file and several files at once. Items with a torrent can be \
+        storage nodes hold the item and has aria2c pull from all of them at once, with \
+        many connections per file and several files in parallel. Items with a torrent can be \
         fetched over BitTorrent instead, with IA's web seeds alongside the swarm.",
     after_long_help = AFTER_HELP,
     after_help = "See --help for target forms, layout, exit codes and examples."
@@ -106,8 +106,8 @@ pub struct Cli {
     pub interactive: bool,
 
     // -------------------------------------------------------------- transfer
-    /// Connections per storage node, per file (IA gets grumpy past ~8)
-    #[arg(short = 'x', long, env = "IA_CONNECTIONS", default_value_t = 8, value_name = "N",
+    /// Connections per storage node, per file (16 is aria2's maximum)
+    #[arg(short = 'x', long, env = "IA_CONNECTIONS", default_value_t = 16, value_name = "N",
           value_parser = clap::value_parser!(u32).range(1..=16), help_heading = "Transfer")]
     pub connections: u32,
 
@@ -120,26 +120,30 @@ pub struct Cli {
     #[arg(
         short = 'k',
         long,
-        default_value = "16M",
+        default_value = "1M",
         value_name = "SIZE",
         help_heading = "Transfer"
     )]
     pub split_size: String,
 
-    /// How to choose storage nodes: speed-test and use the fastest, use every
-    /// working node at once, or let archive.org redirect
-    #[arg(long, value_enum, env = "IA_NODES", default_value_t = NodeMode::Fastest, help_heading = "Transfer")]
+    /// How to choose storage nodes: use every working node at once, speed-test
+    /// and use only the fastest, or let archive.org redirect
+    #[arg(long, value_enum, env = "IA_NODES", default_value_t = NodeMode::All, help_heading = "Transfer")]
     pub nodes: NodeMode,
 
-    /// Shorthand for --nodes all
+    /// Shorthand for --nodes all (the default; overrides IA_NODES)
     #[arg(short = 'b', long, help_heading = "Transfer")]
     pub all_nodes: bool,
+
+    /// Only use the main storage nodes, not alternate locations like *.ca.archive.org
+    #[arg(long, env = "IA_NO_ALTERNATES", help_heading = "Transfer")]
+    pub no_alternates: bool,
 
     /// Use this storage host instead of asking the metadata API (repeatable)
     #[arg(long = "node", value_name = "HOST", help_heading = "Transfer")]
     pub force_nodes: Vec<String>,
 
-    /// Seconds to speed-test each node
+    /// Seconds to speed-test each node (--nodes fastest)
     #[arg(
         short = 't',
         long,
@@ -149,7 +153,7 @@ pub struct Cli {
     )]
     pub test_secs: f64,
 
-    /// Skip the speed test (and use every node) when the item's selection is smaller than this
+    /// With --nodes fastest, skip the test (and use every node) below this selection size
     #[arg(long, default_value = "128M", value_name = "SIZE", value_parser = parse_size,
           help_heading = "Transfer")]
     pub speedtest_min: u64,
@@ -207,6 +211,16 @@ pub struct Cli {
     /// terminal to aria2c itself
     #[arg(long, value_enum, env = "IA_PROGRESS", default_value_t = ProgressMode::Auto, help_heading = "Scripting")]
     pub progress: ProgressMode,
+
+    /// Seconds between progress reports that stay in the scrollback (0 = off)
+    #[arg(
+        long,
+        env = "IA_SUMMARY_INTERVAL",
+        default_value_t = 60,
+        value_name = "SECS",
+        help_heading = "Scripting"
+    )]
+    pub summary_interval: u64,
 
     /// Only print errors
     #[arg(short, long, help_heading = "Scripting")]

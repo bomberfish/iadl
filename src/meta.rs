@@ -19,12 +19,28 @@ pub struct Item {
     pub d2: Option<String>,
     #[serde(default)]
     pub workable_servers: Vec<String>,
+    /// Copies outside the main US cluster (e.g. dnNNNNNN.ca.archive.org),
+    /// each with its own directory.
+    #[serde(default)]
+    pub alternate_locations: AltLocations,
     #[serde(default)]
     pub files: Vec<IaFile>,
     #[serde(default)]
     pub metadata: serde_json::Map<String, Value>,
     #[serde(default, deserialize_with = "de_bool")]
     pub is_dark: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AltLocations {
+    #[serde(default)]
+    pub workable: Vec<AltLocation>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AltLocation {
+    pub server: String,
+    pub dir: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -57,11 +73,32 @@ impl Item {
         }
     }
 
-    pub fn servers(&self) -> Vec<String> {
-        if !self.workable_servers.is_empty() {
-            return self.workable_servers.clone();
+    /// Working storage hosts: the main pair, then (unless excluded) the
+    /// alternate locations the metadata API lists separately.
+    pub fn servers(&self, alternates: bool) -> Vec<String> {
+        let mut v: Vec<String> = if !self.workable_servers.is_empty() {
+            self.workable_servers.clone()
+        } else {
+            self.d1.iter().chain(self.d2.iter()).cloned().collect()
+        };
+        if alternates {
+            for a in &self.alternate_locations.workable {
+                if !v.contains(&a.server) {
+                    v.push(a.server.clone());
+                }
+            }
         }
-        self.d1.iter().chain(self.d2.iter()).cloned().collect()
+        v
+    }
+
+    /// The item's directory on `server`; alternates keep theirs elsewhere.
+    pub fn dir_for(&self, server: &str) -> &str {
+        self.alternate_locations
+            .workable
+            .iter()
+            .find(|a| a.server == server)
+            .map(|a| a.dir.as_str())
+            .unwrap_or_else(|| self.dir.as_deref().unwrap_or_default())
     }
 
     pub fn torrent_name(&self) -> String {
@@ -74,7 +111,7 @@ impl Item {
     }
 
     pub fn node_url(&self, server: &str, path: &str) -> String {
-        let dir = self.dir.as_deref().unwrap_or_default();
+        let dir = self.dir_for(server);
         format!("https://{server}{dir}/{}", encode_path(path))
     }
 

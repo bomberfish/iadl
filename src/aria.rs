@@ -2,7 +2,7 @@
 //! display, or handed the terminal outright (--progress aria2).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -10,9 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use console::style;
-use indicatif::{
-    HumanBytes, HumanDuration, MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle,
-};
+use indicatif::{HumanBytes, MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
@@ -35,7 +33,9 @@ pub fn global_opts(cli: &Cli) -> Vec<String> {
         "--file-allocation=none".into(),
         "--continue=true".into(),
         "--auto-file-renaming=false".into(),
-        format!("--allow-overwrite={}", cli.overwrite),
+        // --overwrite deletes files up front instead; letting aria2 overwrite would
+        // also throw away the prefix kept from the speed test
+        "--allow-overwrite=false".into(),
         "--uri-selector=adaptive".into(),
         "--remote-time=true".into(),
         "--disk-cache=64M".into(),
@@ -109,7 +109,12 @@ pub enum Display {
 pub struct Outcome {
     pub done: usize,
     pub failed: usize,
+    /// Files in the run, finished or not.
+    pub files: usize,
+    /// Bytes transferred by this run only (not what a resumed file already had).
     pub bytes: u64,
+    /// Bytes that were already on disk from earlier runs when this one started.
+    pub resumed: u64,
     pub elapsed: Duration,
     pub interrupted: bool,
 }
@@ -300,15 +305,62 @@ enum St {
 
 struct Track {
     label: String,
+    /// Where an HTTP download lands (dir/out), for skipping its md5 check.
+    path: Option<PathBuf>,
+    /// Fully downloaded and aria2 is reading it back to check the md5.
+    verifying: bool,
     gid: Option<String>,
     total: u64,
     done: u64,
+    /// Bytes that were already on disk from earlier runs (see `observe`).
+    resumed: u64,
+    last_done: u64,
+    last_speed: u64,
+    last_at: Option<Instant>,
     speed: u64,
+    /// Smoothed speed for the ETA, so it doesn't jump with every sample.
+    rate: Ewma,
     state: St,
     bar: Option<ProgressBar>,
     started: Option<Instant>,
     torrent: bool,
     files: usize,
+}
+
+impl Track {
+    /// What this run transferred for the file.
+    fn session(&self) -> u64 {
+        self.done.saturating_sub(self.resumed)
+    }
+
+    /// Separate what this run downloads from what a resumed file already had.
+    /// aria2 reports a resumed download as 0 bytes at first, then jumps to the
+    /// saved progress once it has loaded its control file, so no single
+    /// reading is a reliable baseline. Instead, growth between polls that's far
+    /// beyond what the measured speed allows is counted as already done.
+    fn observe(&mut self) {
+        const SLACK: u64 = 16 << 20;
+        let now = Instant::now();
+        let dt = self
+            .last_at
+            .map(|t| now - t)
+            .unwrap_or(Duration::ZERO)
+            .as_secs_f64();
+        if self.done < self.last_done {
+            // restarted from scratch (e.g. after a checksum failure)
+            self.resumed = self.resumed.min(self.done);
+        } else {
+            let grew = self.done - self.last_done;
+            let rate = self.speed.max(self.last_speed) as f64;
+            let plausible = (rate * dt * 2.0) as u64 + SLACK;
+            if grew > plausible {
+                self.resumed += grew - (rate * dt) as u64;
+            }
+        }
+        self.last_done = self.done;
+        self.last_speed = self.speed;
+        self.last_at = Some(now);
+    }
 }
 
 const KEYS: &[&str] = &[
@@ -330,6 +382,7 @@ pub async fn run_rpc(
     global: &[String],
     jobs: &[Job],
     display: Display,
+    summary_every: Option<Duration>,
 ) -> Result<Outcome> {
     let backend = Backend::start(bin, global).await?;
     let t0 = Instant::now();
@@ -339,33 +392,34 @@ pub async fn run_rpc(
         Display::Bars => ProgressDrawTarget::stderr_with_hz(8),
         _ => ProgressDrawTarget::hidden(),
     });
+    let mut layout = Layout::detect();
     let total_bar = mp.add(ProgressBar::new(0));
-    total_bar.set_style(
-        ProgressStyle::with_template(
-            "{spinner:.green} {prefix:<44.bold} {bar:28.green/black.bright} {bytes:>10} / {total_bytes:<10} {msg}",
-        )
-        .unwrap()
-        .tick_strings(BRAILLE)
-        .progress_chars("━╸━"),
-    );
+    total_bar.set_style(layout.total_style());
     if display == Display::Bars {
         total_bar.enable_steady_tick(Duration::from_millis(80));
     }
-    let file_style = ProgressStyle::with_template(
-        "  {spinner:.cyan} {prefix:<42} {bar:28.cyan/black.bright} {bytes:>10} / {total_bytes:<10} {msg}",
-    )
-    .unwrap()
-    .tick_strings(BRAILLE)
-    .progress_chars("━╸━");
 
     let mut tracks: Vec<Track> = Vec::with_capacity(jobs.len());
     for job in jobs {
         let mut t = Track {
             label: job.label.clone(),
+            path: match &job.kind {
+                Kind::Http { .. } => {
+                    let get = |k: &str| job.opts.iter().find(|(o, _)| o == k).map(|(_, v)| v);
+                    get("out").map(|out| Path::new(get("dir").map_or(".", |d| d)).join(out))
+                }
+                _ => None,
+            },
+            verifying: false,
             gid: None,
             total: job.size.unwrap_or(0),
             done: 0,
+            resumed: 0,
+            last_done: 0,
+            last_speed: 0,
+            last_at: None,
             speed: 0,
+            rate: Ewma::default(),
             state: St::Pending,
             bar: None,
             started: None,
@@ -387,9 +441,9 @@ pub async fn run_rpc(
     }
 
     let mut tick = tokio::time::interval(Duration::from_millis(250));
-    let mut last_plain = Instant::now();
-    let mut last_plain_done = u64::MAX;
+    let mut last_report = Instant::now();
     let mut last_json = Instant::now();
+    let mut total_rate = Ewma::default();
     let mut backend = backend;
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
@@ -454,6 +508,13 @@ pub async fn run_rpc(
             }
             t.done = num("completedLength");
             t.speed = num("downloadSpeed");
+            if matches!(s["status"].as_str(), Some("active" | "complete")) {
+                t.observe();
+            }
+            t.verifying = t.total > 0
+                && t.done >= t.total
+                && (s.get("verifiedLength").is_some() || s.get("verifyIntegrityPending").is_some());
+            t.rate.push(t.speed);
             match s["status"].as_str().unwrap_or("") {
                 "active" => {
                     if t.state == St::Pending {
@@ -461,8 +522,8 @@ pub async fn run_rpc(
                         t.started = Some(Instant::now());
                         if display == Display::Bars {
                             let pb = mp.insert_before(&total_bar, ProgressBar::new(t.total));
-                            pb.set_style(file_style.clone());
-                            pb.set_prefix(shorten(&t.label, 42));
+                            pb.set_style(layout.file_style());
+                            pb.set_prefix(layout.name(&t.label));
                             pb.enable_steady_tick(Duration::from_millis(80));
                             t.bar = Some(pb);
                         }
@@ -479,19 +540,23 @@ pub async fn run_rpc(
                         pb.set_position(t.done);
                         let verifying = s.get("verifiedLength").is_some()
                             || s.get("verifyIntegrityPending").is_some();
+                        let rate = layout.rate(t.speed, t.rate.eta(t.total.saturating_sub(t.done)));
                         let msg = if verifying {
-                            "verifying".to_string()
+                            let checked = num("verifiedLength");
+                            let pct = (checked * 100).checked_div(t.total).unwrap_or(0);
+                            if t.path.is_some() && t.done >= t.total {
+                                format!("md5 check {pct:>3}%  ^C skips")
+                            } else {
+                                format!("verifying {pct:>3}%")
+                            }
                         } else if t.torrent && s["seeder"] == "true" {
                             format!("seeding, {} peers", num("connections"))
                         } else if t.torrent {
-                            format!(
-                                "{}/s  {} seeds {} conns",
-                                HumanBytes(t.speed),
-                                num("numSeeders"),
-                                num("connections")
-                            )
+                            let peers =
+                                format!("{}/{} seeds/conns", num("numSeeders"), num("connections"));
+                            layout.extra(rate, peers, false)
                         } else {
-                            format!("{}/s  {} conns", HumanBytes(t.speed), num("connections"))
+                            layout.extra(rate, format!("{} conns", num("connections")), false)
                         };
                         pb.set_message(msg);
                     }
@@ -506,9 +571,23 @@ pub async fn run_rpc(
                         remove_placeholders(cleanup);
                     }
                     out.done += t.files;
-                    out.bytes += t.total;
                     finish_bar(&mp, t);
                     let secs = t.started.map(|s| s.elapsed().as_secs_f64()).unwrap_or(0.0);
+                    let fresh = t.session();
+                    // e.g. "286.56 MiB, 25.1 MiB/s" or, for a resumed file,
+                    // "286.56 MiB, resumed: 68.56 MiB this run at 6.06 MiB/s"
+                    let detail = if t.resumed == 0 {
+                        format!("{}, {}", HumanBytes(t.total), avg(fresh, secs))
+                    } else if fresh < 1 << 20 {
+                        format!("{}, finished from an earlier run", HumanBytes(t.total))
+                    } else {
+                        format!(
+                            "{}, resumed: {} this run at {}",
+                            HumanBytes(t.total),
+                            HumanBytes(fresh),
+                            avg(fresh, secs)
+                        )
+                    };
                     match display {
                         Display::Bars | Display::Plain => {
                             let _ = mp_or_eprint(
@@ -518,17 +597,12 @@ pub async fn run_rpc(
                                     "{} {}  {}",
                                     style("done ").green(),
                                     t.label,
-                                    style(format!(
-                                        "{}, {}",
-                                        HumanBytes(t.total),
-                                        avg(t.total, secs)
-                                    ))
-                                    .dim()
+                                    style(detail).dim()
                                 ),
                             );
                         }
                         Display::Json => event(
-                            json!({"event": "done", "label": t.label, "bytes": t.total, "secs": secs}),
+                            json!({"event": "done", "label": t.label, "bytes": t.total, "transferred": fresh, "secs": secs}),
                         ),
                         Display::None => {}
                     }
@@ -559,46 +633,57 @@ pub async fn run_rpc(
             .map(|t| t.files)
             .sum();
         let nfiles: usize = tracks.iter().map(|t| t.files).sum();
-        let eta = (speed > 0).then(|| Duration::from_secs(total.saturating_sub(done) / speed));
+        total_rate.push(speed);
+        // queued files count too: this is when everything is done, not just what's running
+        let eta = total_rate.eta(total.saturating_sub(done));
+        // periodic snapshot that stays in the scrollback, like aria2c's own
+        let report_due = summary_every.is_some_and(|every| last_report.elapsed() >= every);
+        if report_due && matches!(display, Display::Bars | Display::Plain) {
+            last_report = Instant::now();
+            let lines = snapshot(
+                &tracks,
+                done,
+                total,
+                speed,
+                eta,
+                finished,
+                nfiles,
+                layout.width,
+            );
+            for l in lines {
+                let _ = mp_or_eprint(&mp, display, l);
+            }
+        }
         match display {
             Display::Bars => {
+                // follow terminal resizes
+                let now = Layout::detect();
+                if now.width != layout.width {
+                    layout = now;
+                    total_bar.set_style(layout.total_style());
+                    for t in &tracks {
+                        if let Some(pb) = &t.bar {
+                            pb.set_style(layout.file_style());
+                            pb.set_prefix(layout.name(&t.label));
+                        }
+                    }
+                }
                 total_bar.set_length(total);
                 total_bar.set_position(done);
-                total_bar.set_prefix(format!("total  {finished}/{nfiles} files"));
-                total_bar.set_message(match eta {
-                    Some(e) => format!("{}/s  eta {}", HumanBytes(speed), HumanDuration(e)),
-                    None => format!("{}/s", HumanBytes(speed)),
-                });
-            }
-            Display::Plain
-                if last_plain.elapsed() >= Duration::from_secs(5)
-                    && (done != last_plain_done
-                        || last_plain.elapsed() >= Duration::from_secs(60)) =>
-            {
-                last_plain = Instant::now();
-                last_plain_done = done;
-                let pct = if total > 0 {
-                    done as f64 * 100.0 / total as f64
-                } else {
-                    0.0
-                };
-                eprintln!(
-                    "{}",
-                    style(format!(
-                        "      {pct:5.1}%  {} / {}  {}/s  {finished}/{} files",
-                        HumanBytes(done),
-                        HumanBytes(total),
-                        HumanBytes(speed),
-                        nfiles
-                    ))
-                    .dim()
-                );
+                total_bar.set_prefix(layout.name(&format!("total  {finished}/{nfiles} files")));
+                let rate = layout.rate(speed, eta);
+                let elapsed = format!("elapsed {}", clock(t0.elapsed()));
+                total_bar.set_message(layout.extra(rate, elapsed, true));
             }
             Display::Json if last_json.elapsed() >= Duration::from_secs(1) => {
                 last_json = Instant::now();
                 event(
                     json!({"event": "progress", "completed": done, "total": total, "speed": speed,
-                             "files_done": finished, "files": nfiles}),
+                             "eta_secs": eta.map(|e| e.as_secs()), "files_done": finished, "files": nfiles,
+                             "active": tracks.iter().filter(|t| t.state == St::Active).map(|t| json!({
+                                 "label": t.label, "completed": t.done, "total": t.total, "speed": t.speed,
+                                 "eta_secs": t.rate.eta(t.total.saturating_sub(t.done)).map(|e| e.as_secs()),
+                             })).collect::<Vec<_>>()}),
                 );
             }
             _ => {}
@@ -616,15 +701,35 @@ pub async fn run_rpc(
         );
     }
     backend.stop(out.interrupted).await;
-    out.elapsed = t0.elapsed();
     if out.interrupted {
-        // count what got done before the interrupt
-        out.bytes += tracks
-            .iter()
-            .filter(|t| t.state == St::Active)
-            .map(|t| t.done)
-            .sum::<u64>();
+        // Every byte of these is on disk; only the md5 check was cut short.
+        // Without the control file the next run sees them as complete
+        // instead of checking all over again.
+        for t in tracks
+            .iter_mut()
+            .filter(|t| t.verifying && t.state == St::Active)
+        {
+            let Some(path) = &t.path else { continue };
+            let ctl = PathBuf::from(format!("{}.aria2", path.display()));
+            let size = std::fs::metadata(path).map(|m| m.len()).ok();
+            if size == Some(t.total) && (!ctl.exists() || std::fs::remove_file(&ctl).is_ok()) {
+                t.state = St::Complete;
+                out.done += 1;
+                if display != Display::Json {
+                    eprintln!(
+                        "{}  {}  {}",
+                        style("done ").green(),
+                        t.label,
+                        style("downloaded, md5 check skipped").yellow()
+                    );
+                }
+            }
+        }
     }
+    out.elapsed = t0.elapsed();
+    out.files = tracks.iter().map(|t| t.files).sum();
+    out.bytes = tracks.iter().map(Track::session).sum();
+    out.resumed = tracks.iter().map(|t| t.resumed.min(t.done)).sum();
     Ok(out)
 }
 
@@ -687,6 +792,144 @@ pub fn avg(bytes: u64, secs: f64) -> String {
     }
 }
 
+/// Column widths for the progress lines. Every column has a fixed width so
+/// the bars line up, and the whole line stays narrower than the terminal: a
+/// line that wraps throws off the redraw and leaves the display misaligned.
+struct Layout {
+    width: usize,
+    /// Room for byte counts and connection details.
+    wide: bool,
+    name: usize,
+    bar: usize,
+}
+
+/// Width of the column after the eta ("48 conns", "elapsed 1h02m03s").
+const EXTRA: usize = 17;
+
+impl Layout {
+    fn detect() -> Self {
+        let width = console::Term::stderr()
+            .size_checked()
+            .map(|(_, w)| w as usize)
+            .unwrap_or(100);
+        // indent+spinner (4), gaps (2), rate+eta (24); wide adds the byte
+        // counts "123.45 GiB / 123.45 GiB" (24) and EXTRA (2+17), narrow a
+        // percentage (5). One column spare: some terminals wrap on the last.
+        let base = 4 + 2 + 24 + 1;
+        let wide_fixed = base + 24 + 2 + EXTRA;
+        let wide = width >= wide_fixed + 40;
+        let spare = width.saturating_sub(if wide { wide_fixed } else { base + 5 });
+        let name = (spare * 3 / 5).clamp(6, 48);
+        let bar = spare.saturating_sub(name).clamp(4, 40);
+        Self {
+            width,
+            wide,
+            name,
+            bar,
+        }
+    }
+
+    fn file_style(&self) -> ProgressStyle {
+        self.style("  {spinner:.cyan} {prefix} {bar:W.cyan/black.bright} ")
+    }
+
+    fn total_style(&self) -> ProgressStyle {
+        self.style("{spinner:.green}   {prefix:.bold} {bar:W.green/black.bright} ")
+    }
+
+    fn style(&self, head: &str) -> ProgressStyle {
+        let tail = if self.wide {
+            "{bytes:>10} / {total_bytes:<10} {msg}"
+        } else {
+            "{percent:>3}% {msg}"
+        };
+        let head = head.replace(":W.", &format!(":{}.", self.bar));
+        ProgressStyle::with_template(&format!("{head}{tail}"))
+            .unwrap()
+            .tick_strings(BRAILLE)
+            .progress_chars("━╸━")
+    }
+
+    /// A label cut (keeping its end) and padded to the name column.
+    fn name(&self, label: &str) -> String {
+        format!("{:<w$}", shorten(label, self.name), w = self.name)
+    }
+
+    fn rate(&self, speed: u64, eta: Option<Duration>) -> String {
+        format!(
+            "{:>11}  eta {:>7}",
+            format!("{}/s", HumanBytes(speed)),
+            eta.map(clock).unwrap_or_else(|| "-".into())
+        )
+    }
+
+    /// The trailing column, padded before styling so escapes don't count.
+    fn extra(&self, rate: String, text: String, dim: bool) -> String {
+        if !self.wide {
+            return rate;
+        }
+        let text: String = format!("{text:<EXTRA$}").chars().take(EXTRA).collect();
+        let text = if dim {
+            style(text).dim().to_string()
+        } else {
+            text
+        };
+        format!("{rate}  {text}")
+    }
+}
+
+/// The lines of a periodic progress report.
+#[allow(clippy::too_many_arguments)]
+fn snapshot(
+    tracks: &[Track],
+    done: u64,
+    total: u64,
+    speed: u64,
+    eta: Option<Duration>,
+    finished: usize,
+    nfiles: usize,
+    width: usize,
+) -> Vec<String> {
+    let pct = |d: u64, t: u64| {
+        if t > 0 {
+            d as f64 * 100.0 / t as f64
+        } else {
+            0.0
+        }
+    };
+    let fmt_eta = |e: Option<Duration>| e.map(clock).unwrap_or_else(|| "-".into());
+    let now = jiff::ZonedDateTime::now().strftime("%H:%M:%S").to_string();
+    let mut v = vec![format!(
+        "{} {:5.1}%  {} / {}  {}/s  eta {}  {finished}/{nfiles} files done",
+        style(format!("[{now}]")).dim(),
+        pct(done, total),
+        HumanBytes(done),
+        HumanBytes(total),
+        HumanBytes(speed),
+        fmt_eta(eta),
+    )];
+    let active: Vec<&Track> = tracks.iter().filter(|t| t.state == St::Active).collect();
+    if active.len() > 1 {
+        for t in active {
+            v.push(
+                style({
+                    let head = format!(
+                        "           {:5.1}%  {:>11}  eta {:>7}  ",
+                        pct(t.done, t.total),
+                        format!("{}/s", HumanBytes(t.speed)),
+                        fmt_eta(t.rate.eta(t.total.saturating_sub(t.done))),
+                    );
+                    let room = width.saturating_sub(head.len() + 1).max(12);
+                    format!("{head}{}", shorten(&t.label, room))
+                })
+                .dim()
+                .to_string(),
+            );
+        }
+    }
+    v
+}
+
 /// Keep the end of long paths; that's usually where the interesting part is.
 fn shorten(s: &str, width: usize) -> String {
     let n = s.chars().count();
@@ -698,15 +941,34 @@ fn shorten(s: &str, width: usize) -> String {
 }
 
 pub fn summary(out: &Outcome, skipped: usize) -> String {
-    let mut s = format!(
-        "{} {} file{}, {} in {} ({})",
-        style("fetched").bold(),
-        out.done,
-        if out.done == 1 { "" } else { "s" },
-        HumanBytes(out.bytes),
-        HumanDuration(out.elapsed),
-        avg(out.bytes, out.elapsed.as_secs_f64()),
-    );
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let rate = avg(out.bytes, out.elapsed.as_secs_f64());
+    let mut s = if out.interrupted {
+        format!(
+            "{} after {}: {}/{} file{} finished, {} transferred ({rate})",
+            style("stopped").yellow().bold(),
+            clock(out.elapsed),
+            out.done,
+            out.files,
+            plural(out.files),
+            HumanBytes(out.bytes),
+        )
+    } else {
+        format!(
+            "{} {} file{}, {} transferred in {} ({rate})",
+            style("fetched").bold(),
+            out.done,
+            plural(out.done),
+            HumanBytes(out.bytes),
+            clock(out.elapsed),
+        )
+    };
+    if out.resumed > 0 {
+        s += &format!(
+            ", {} was already done from earlier runs",
+            HumanBytes(out.resumed)
+        );
+    }
     if skipped > 0 {
         s += &format!(", {skipped} already present");
     }
@@ -714,4 +976,126 @@ pub fn summary(out: &Outcome, skipped: usize) -> String {
         s += &format!(", {}", style(format!("{} failed", out.failed)).red().bold());
     }
     s
+}
+
+/// Exponentially weighted speed, sampled every poll (~250ms). Weighting
+/// recent samples at 0.2 gives a time constant of about a second: steady
+/// enough to read, quick enough to follow a real change.
+#[derive(Default)]
+struct Ewma(Option<f64>);
+
+impl Ewma {
+    fn push(&mut self, sample: u64) {
+        let x = sample as f64;
+        self.0 = Some(match self.0 {
+            None => x,
+            Some(prev) => 0.2 * x + 0.8 * prev,
+        });
+    }
+
+    fn eta(&self, remaining: u64) -> Option<Duration> {
+        match self.0 {
+            Some(r) if r >= 1.0 => Some(Duration::from_secs_f64(remaining as f64 / r)),
+            _ if remaining == 0 => Some(Duration::ZERO),
+            _ => None,
+        }
+    }
+}
+
+/// 3s, 4m05s, 1h02m03s, 2d03h04m
+pub fn clock(d: Duration) -> String {
+    let s = d.as_secs();
+    let (days, h, m, sec) = (s / 86400, s % 86400 / 3600, s % 3600 / 60, s % 60);
+    if days > 0 {
+        format!("{days}d{h:02}h{m:02}m")
+    } else if h > 0 {
+        format!("{h}h{m:02}m{sec:02}s")
+    } else if m > 0 {
+        format!("{m}m{sec:02}s")
+    } else {
+        format!("{sec}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clocks() {
+        assert_eq!(clock(Duration::from_secs(3)), "3s");
+        assert_eq!(clock(Duration::from_secs(245)), "4m05s");
+        assert_eq!(clock(Duration::from_secs(3723)), "1h02m03s");
+        assert_eq!(
+            clock(Duration::from_secs(2 * 86400 + 3 * 3600 + 4 * 60)),
+            "2d03h04m"
+        );
+    }
+
+    fn track() -> Track {
+        Track {
+            label: String::new(),
+            path: None,
+            verifying: false,
+            gid: None,
+            total: 1 << 30,
+            done: 0,
+            resumed: 0,
+            last_done: 0,
+            last_speed: 0,
+            last_at: None,
+            speed: 0,
+            rate: Ewma::default(),
+            state: St::Active,
+            bar: None,
+            started: None,
+            torrent: false,
+            files: 1,
+        }
+    }
+
+    #[test]
+    fn resume_jump_is_not_counted_as_transferred() {
+        let mut t = track();
+        // first poll: aria2 says 0 even though 500 MiB are on disk
+        t.observe();
+        // next poll: the saved progress appears, plus a bit of real download
+        t.last_at = Some(Instant::now() - Duration::from_millis(250));
+        t.done = (500 << 20) + (2 << 20);
+        t.speed = 8 << 20;
+        t.observe();
+        assert!(t.session() < 4 << 20, "session {}", t.session());
+        // steady downloading afterwards counts in full
+        t.last_at = Some(Instant::now() - Duration::from_secs(1));
+        t.done += 8 << 20;
+        t.observe();
+        assert!(
+            t.session() >= 10 << 20 && t.session() < 12 << 20,
+            "session {}",
+            t.session()
+        );
+    }
+
+    #[test]
+    fn fresh_download_counts_everything() {
+        let mut t = track();
+        t.observe();
+        for _ in 0..8 {
+            t.last_at = Some(Instant::now() - Duration::from_millis(250));
+            t.speed = 40 << 20;
+            t.done += 10 << 20;
+            t.observe();
+        }
+        assert_eq!(t.session(), 80 << 20);
+    }
+
+    #[test]
+    fn ewma_eta() {
+        let mut e = Ewma::default();
+        assert_eq!(e.eta(100), None);
+        e.push(10);
+        assert_eq!(e.eta(100), Some(Duration::from_secs(10)));
+        e.push(0);
+        assert_eq!(e.eta(80), Some(Duration::from_secs(10)));
+    }
 }

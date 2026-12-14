@@ -10,12 +10,14 @@ mod select;
 mod speedtest;
 mod target;
 mod torrent;
+mod tty;
 mod ui;
 
 use std::collections::HashMap;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -29,6 +31,9 @@ use crate::meta::{IaFile, Item};
 use crate::plan::{Job, Kind, dir_str};
 use crate::target::Target;
 use crate::torrent::Torrent;
+
+/// Set while aria2 owns the download and handles ^C itself (gracefully).
+pub static DOWNLOADING: AtomicBool = AtomicBool::new(false);
 
 pub const USER_AGENT: &str = concat!("iadl/", env!("CARGO_PKG_VERSION"), " (+aria2)");
 
@@ -83,6 +88,24 @@ struct Chosen {
 }
 
 async fn run(cli: Cli) -> Result<u8> {
+    // Before aria2 is running, ^C means stop right now: put the terminal back
+    // and go. (The speed test writes plain prefixes, so its file stays usable.)
+    tokio::spawn(async {
+        loop {
+            if tokio::signal::ctrl_c().await.is_err() {
+                return;
+            }
+            if !DOWNLOADING.load(Ordering::SeqCst) {
+                tty::restore();
+                if std::io::stderr().is_terminal() {
+                    eprint!("\r\x1b[2K");
+                }
+                eprintln!("{}", style("interrupted").yellow());
+                std::process::exit(130);
+            }
+        }
+    });
+
     let targets = match collect_targets(&cli.targets) {
         Ok(t) => t,
         Err(e) => {
@@ -153,6 +176,11 @@ async fn run(cli: Cli) -> Result<u8> {
         return Ok(4);
     }
 
+    // keystrokes from here on would only scribble over spinners and bars
+    let mut no_echo = (std::io::stderr().is_terminal() && cli.progress != ProgressMode::Aria2)
+        .then(tty::no_echo)
+        .flatten();
+
     // ---- build the plan
     let mut jobs: Vec<Job> = Vec::new();
     let mut skipped = 0usize;
@@ -186,6 +214,8 @@ async fn run(cli: Cli) -> Result<u8> {
     let global = aria::global_opts(&cli);
     let display = match (cli.progress, cli.quiet) {
         (ProgressMode::Aria2, _) => {
+            drop(no_echo.take());
+            DOWNLOADING.store(true, Ordering::SeqCst);
             let code = aria::run_exec(&cli.aria2c, &global, &jobs).await?;
             return Ok(if code == 0 {
                 0
@@ -207,12 +237,15 @@ async fn run(cli: Cli) -> Result<u8> {
             }
         }
     };
-    let out = aria::run_rpc(&cli.aria2c, &global, &jobs, display).await?;
+    DOWNLOADING.store(true, Ordering::SeqCst);
+    let every = (cli.summary_interval > 0).then(|| Duration::from_secs(cli.summary_interval));
+    let out = aria::run_rpc(&cli.aria2c, &global, &jobs, display, every).await?;
+    drop(no_echo);
     if display == aria::Display::Json {
         println!(
             "{}",
             serde_json::json!({"event": "summary", "done": out.done, "failed": out.failed, "skipped": skipped,
-                               "bytes": out.bytes, "secs": out.elapsed.as_secs_f64(), "interrupted": out.interrupted})
+                               "bytes": out.bytes, "resumed": out.resumed, "secs": out.elapsed.as_secs_f64(), "interrupted": out.interrupted})
         );
     } else if !cli.quiet || out.failed > 0 {
         eprintln!("{}", aria::summary(&out, skipped));
@@ -376,7 +409,14 @@ async fn plan_item(
     let mut todo: Vec<&IaFile> = Vec::new();
     for &i in &c.files {
         let f = &item.files[i];
-        if !cli.overwrite && is_complete(&cli.dir, &out_for(&f.name), f.size) {
+        let out = out_for(&f.name);
+        if cli.overwrite {
+            // start clean; with no file and no control file aria2 fetches from zero
+            if !cli.dry_run {
+                let _ = std::fs::remove_file(cli.dir.join(&out));
+                let _ = std::fs::remove_file(cli.dir.join(format!("{out}.aria2")));
+            }
+        } else if is_complete(&cli.dir, &out, f.size) {
             skipped += 1;
             continue;
         }
@@ -556,7 +596,7 @@ async fn plan_item(
 
     // ---- direct part
     if !http.is_empty() || !c.loose_paths.is_empty() {
-        let servers = pick_servers(cli, client, item, &http).await;
+        let servers = pick_servers(cli, client, item, &http, &out_for).await;
         let n = servers.len().max(1) as u32;
         for f in &http {
             let uris: Vec<String> = if servers.is_empty() {
@@ -605,20 +645,21 @@ async fn plan_item(
 
 /// Base URLs for BEP 19 web seeding: aria2 appends <id>/<path>.
 fn web_seeds(cli: &Cli, item: &Item) -> Vec<String> {
-    let parent = item
-        .dir
-        .as_deref()
-        .and_then(|d| d.rsplit_once('/'))
-        .map(|(p, _)| p)
-        .unwrap_or("");
     let hosts = if cli.force_nodes.is_empty() {
-        item.servers()
+        item.servers(!cli.no_alternates)
     } else {
         cli.force_nodes.clone()
     };
     let mut v: Vec<String> = hosts
         .iter()
-        .map(|h| format!("https://{h}{parent}/"))
+        .map(|h| {
+            let parent = item
+                .dir_for(h)
+                .rsplit_once('/')
+                .map(|(p, _)| p)
+                .unwrap_or("");
+            format!("https://{h}{parent}/")
+        })
         .collect();
     v.push("https://archive.org/download/".into());
     v
@@ -630,11 +671,12 @@ async fn pick_servers(
     client: &reqwest::Client,
     item: &Item,
     files: &[&IaFile],
+    out_for: &dyn Fn(&str) -> String,
 ) -> Vec<String> {
     if !cli.force_nodes.is_empty() {
         return cli.force_nodes.clone();
     }
-    let servers = item.servers();
+    let servers = item.servers(!cli.no_alternates);
     match cli.node_mode() {
         NodeMode::Redirect => return vec![],
         NodeMode::All => return servers,
@@ -654,6 +696,22 @@ async fn pick_servers(
         .or_else(|| files.first());
     let Some(probe) = probe else { return servers };
 
+    // keep the test's bytes as the start of the real download, unless this is
+    // a dry run or aria2 already has its own record of the file
+    let keep = (!cli.dry_run)
+        .then(|| {
+            let out = out_for(&probe.name);
+            let dest = cli.dir.join(&out);
+            let has_ctl = cli.dir.join(format!("{out}.aria2")).exists();
+            let len = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+            let sane = probe.size.is_none_or(|s| len <= s);
+            (!has_ctl && sane).then_some(speedtest::Keep {
+                dest,
+                size: probe.size,
+            })
+        })
+        .flatten();
+
     let ranked = speedtest::rank(
         client,
         item,
@@ -661,6 +719,7 @@ async fn pick_servers(
         &probe.name,
         cli.test_secs,
         cli.quiet,
+        keep,
     )
     .await;
     match ranked.first() {

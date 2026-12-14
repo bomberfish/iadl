@@ -2,11 +2,13 @@
 
 `ia` downloads from archive.org as fast as your connection allows.
 
-Every IA item lives on one or two storage nodes, and `archive.org/download/`
-sends you to one of them, which isn't necessarily the fast one. `ia` asks the
-metadata API which nodes are up, speed-tests them, and hands the winner to
-[aria2c](https://aria2.github.io/) with several connections per file and
-several files at once. Items with a torrent can come over BitTorrent instead,
+Every IA item lives on one or two storage nodes in the US, often with another
+copy at an alternate location such as `dnNNNNNN.ca.archive.org`, and
+`archive.org/download/` sends you to just one of them. `ia` asks the metadata
+API which nodes are up, alternates included, and has
+[aria2c](https://aria2.github.io/) pull from all of them at once, with
+16 connections per node per file and several files in parallel. That's about
+twice as fast as a single node at 8 connections (see [Speed](#speed)). Items with a torrent can come over BitTorrent instead,
 with live IA nodes as web seeds alongside the swarm.
 
 ```
@@ -71,24 +73,50 @@ flag can be repeated:
 - A single file from a download link goes to `DIR/<basename>`.
 - Anything picked from an item goes to `DIR/<id>/<path>`, or `DIR/<path>` with
   `--no-item-dir`. This matches the torrent layout.
-- Files that already exist at the expected size are skipped (`--overwrite` to
-  re-fetch). Partial downloads with a `.aria2` control file resume, including
-  after Ctrl-C.
+- Files that already exist at the expected size are skipped. `--overwrite`
+  deletes them (and any `.aria2` control file) and fetches them again.
+  Partial downloads with a `.aria2` control file resume, including after
+  Ctrl-C.
 - MD5 sums from the metadata are checked by aria2 after each download
   (`--no-verify` to skip).
 
 ## Speed
 
-- `--nodes fastest` (default): tests each node for `-t` seconds (default 6)
-  using the largest selected file, then uses the fastest. When the selection
-  is under `--speedtest-min` (128M) there's no test; every node is used and
-  aria2's adaptive URI selector sorts them out.
-- `--nodes all` / `-b`: all nodes at once, with no test.
+The defaults come from benchmarks against IA (a 495 MB file, run to
+completion, which includes the slow finish where connections drop off):
+
+| setting                                 | time  |
+|-----------------------------------------|-------|
+| 1 node, 8 connections, 16M pieces (old) | 75s   |
+| 1 node, 16 connections, 1M pieces       | 52s   |
+| both US nodes, 16 connections, 1M pieces| 35s   |
+| US + Canadian nodes (current default)   | 28s   |
+
+With the Canadian node included, every combination reached about 19 MiB/s,
+which looks like the test connection's limit; US nodes alone took 46s. Which
+nodes are fastest depends on where you are, so `ia` uses all of them and lets
+aria2 shift work toward whichever is quickest.
+
+On multi-file selections, 2 or more files in parallel gained another ~40%
+over 1; 4 and 8 were no faster than 2, but 4 helps items with many small
+files. None of these runs hit any errors or throttling, at up to 128
+connections.
+
+- `--nodes all` (default): every working node at once, including the
+  alternate locations listed under `alternate_locations` in the metadata
+  (`--no-alternates` to leave those out). aria2's adaptive URI selector
+  favors the faster ones.
+- `--nodes fastest`: speed-test each node for `-t` seconds (default 6) on the
+  largest selected file, then use only the winner. Selections under
+  `--speedtest-min` (128M) skip the test. The bytes fetched during the test
+  aren't wasted: each node continues the destination file where the previous
+  one stopped, and aria2 resumes from there. The MD5 check covers the joined
+  file.
 - `--nodes redirect`: let archive.org choose.
 - `--node HOST`: use a specific host (repeatable).
-- `-x` sets connections per node per file (default 8; IA throttles past
-  that), `-j` sets files in parallel (default 4), `-k` sets the minimum split
-  size.
+- `-x` sets connections per node per file (default 16, aria2's maximum), `-j`
+  sets files in parallel (default 4), `-k` sets the minimum piece size per
+  connection (default 1M).
 
 ## BitTorrent
 
@@ -141,6 +169,32 @@ Credentials come from the `ia.ini` that the official Python tool's
 `ia configure` writes (`~/.config/internetarchive/ia.ini`,
 `~/.config/ia.ini`, `~/.ia`, or `$IA_CONFIG_FILE`). You can also pass
 `--cookie "logged-in-user=...; logged-in-sig=..."`. `--no-auth` sends nothing.
+
+## Progress and interrupts
+
+Each running file shows its speed, connection count and ETA. The total line
+shows overall speed, an ETA that includes queued files, and elapsed time.
+ETAs use a smoothed speed so they don't jump around. Columns are sized to the
+terminal (and follow resizes) so lines never wrap; narrow terminals show a
+percentage instead of byte counts.
+
+Like aria2c, `ia` also prints a timestamped report every 60 seconds that
+stays in the scrollback, with a line per file when several are running.
+`--summary-interval SECS` changes the interval (`0` turns it off), and in
+`--progress plain` mode it sets how often progress lines are printed.
+
+After a file finishes downloading, aria2 reads it back to check its MD5,
+which can take several minutes for a very large file on a slow disk. The bar
+shows `md5 check NN%` while this runs. Ctrl-C there skips the check: the file
+is complete on disk, so `ia` marks it done instead of checking it all over
+again on the next run.
+
+While `ia` runs, typed keys are not echoed, so they can't break up the
+display; anything typed is discarded on exit.
+
+Ctrl-C during a download stops aria2 gracefully, and running the same
+command again resumes. Ctrl-C earlier (metadata, picker, speed test) exits
+at once with status 130 and keeps whatever the speed test already wrote.
 
 ## How it runs aria2
 
