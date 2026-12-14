@@ -149,3 +149,7 @@ random secret, in its own process group, tied to `ia`'s lifetime with
 `--stop-with-process`. It adds each download over RPC and polls status to draw
 progress. On Ctrl-C it asks aria2 to shut down gracefully so control files get
 written and the next run resumes.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

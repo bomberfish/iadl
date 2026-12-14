@@ -3,6 +3,7 @@ name = "iadl"
 version = "0.1.0"
 edition = "2024"
 description = "iadl - The Internet Archive Downloader"
+license = "MIT"
 readme = "README.md"
 keywords = ["archive-org", "aria2", "downloader", "bittorrent"]
 categories = ["command-line-utilities"]
