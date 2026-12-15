@@ -43,6 +43,8 @@ pub fn global_opts(cli: &Cli) -> Vec<String> {
         "--console-log-level=warn".into(),
         "--follow-torrent=true".into(),
         "--bt-save-metadata=false".into(),
+        // otherwise every torrent sent over RPC is saved as <infohash>.torrent in the cwd
+        "--rpc-save-upload-metadata=false".into(),
         format!("--user-agent={}", crate::USER_AGENT),
     ];
     match cli.seed_ratio {
@@ -442,6 +444,8 @@ pub async fn run_rpc(
 
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut last_report = Instant::now();
+    let mut last_ok = Instant::now();
+    let mut last_stall = Instant::now();
     let mut last_json = Instant::now();
     let mut total_rate = Ewma::default();
     let mut backend = backend;
@@ -480,9 +484,33 @@ pub async fn run_rpc(
                 )
             })
             .collect();
-        let results = match backend.rpc.multicall(calls).await {
-            Ok(r) => r,
-            Err(_) => continue, // transient; the child-exit arm catches real deaths
+        // aria2 answers RPC from the same loop that does its disk reads, so a
+        // slow or contended disk (mostly while hashing existing data) can stall
+        // it. Don't wait long: keep the display and Ctrl-C responsive, and say
+        // why the numbers aren't moving.
+        let polled =
+            tokio::time::timeout(Duration::from_secs(2), backend.rpc.multicall(calls)).await;
+        let results = match polled {
+            Ok(Ok(r)) => {
+                last_ok = Instant::now();
+                r
+            }
+            _ => {
+                // transient; the child-exit arm catches real deaths
+                let quiet_for = last_ok.elapsed();
+                if quiet_for >= Duration::from_secs(4) {
+                    let note = format!("waiting on disk {}", clock(quiet_for));
+                    match display {
+                        Display::Bars => total_bar.set_message(style(note).yellow().to_string()),
+                        Display::Plain if last_stall.elapsed() >= Duration::from_secs(30) => {
+                            last_stall = Instant::now();
+                            eprintln!("{}", style(note).yellow());
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
         };
 
         for (&i, res) in live.iter().zip(results) {
@@ -547,7 +575,7 @@ pub async fn run_rpc(
                             if t.path.is_some() && t.done >= t.total {
                                 format!("md5 check {pct:>3}%  ^C skips")
                             } else {
-                                format!("verifying {pct:>3}%")
+                                format!("checking existing {pct:>3}%")
                             }
                         } else if t.torrent && s["seeder"] == "true" {
                             format!("seeding, {} peers", num("connections"))

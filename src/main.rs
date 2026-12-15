@@ -404,6 +404,19 @@ async fn plan_item(
         }
     };
 
+    // A torrent download keeps one control file for the whole item and
+    // creates its files at full size up front, so while that control file is
+    // around, a full-size file proves nothing.
+    let torrent_ctl = cli.dir.join(format!("{}.aria2", item.id));
+    let mut torrent_partial = torrent_ctl.exists();
+    if torrent_partial && cli.overwrite {
+        if !cli.dry_run {
+            let _ = std::fs::remove_file(&torrent_ctl);
+        }
+        torrent_partial = false;
+    }
+    let mut held = 0;
+
     // drop files that are already complete
     let mut skipped = 0;
     let mut todo: Vec<&IaFile> = Vec::new();
@@ -415,6 +428,12 @@ async fn plan_item(
             if !cli.dry_run {
                 let _ = std::fs::remove_file(cli.dir.join(&out));
                 let _ = std::fs::remove_file(cli.dir.join(format!("{out}.aria2")));
+            }
+        } else if torrent_partial {
+            // only aria2's torrent mode can tell what's done in these
+            if !c.torrent && cli.dir.join(&out).exists() {
+                held += 1;
+                continue;
             }
         } else if is_complete(&cli.dir, &out, f.size) {
             skipped += 1;
@@ -438,6 +457,20 @@ async fn plan_item(
             style("skip").dim(),
             if skipped == 1 { "" } else { "s" },
             cli.dir.display()
+        );
+    }
+
+    if held > 0 {
+        eprintln!(
+            "{}",
+            ui::warn(&format!(
+                "{held} file{} of {} belong to an unfinished torrent download ({}); \
+                 run with -T to resume, or --overwrite to start over. Skipping {}.",
+                if held == 1 { "" } else { "s" },
+                item.id,
+                torrent_ctl.display(),
+                if held == 1 { "it" } else { "them" },
+            ))
         );
     }
 
@@ -488,12 +521,14 @@ async fn plan_item(
                         let mut select = Vec::new();
                         let mut index_out = Vec::new();
                         let mut size = 0u64;
+                        let mut outs: Vec<String> = Vec::new();
                         for f in &todo {
                             match tor.index_of(&f.name, f.size) {
                                 Some(idx) => {
                                     select.push(idx);
                                     size += f.size.unwrap_or(tor.files[idx - 1].1);
                                     let want = out_for(&f.name);
+                                    outs.push(want.clone());
                                     if want != tor.default_out(idx) {
                                         index_out.push((idx, want));
                                     }
@@ -542,7 +577,15 @@ async fn plan_item(
                             dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
                             cleanup.extend(dirs);
                             // aria2 would drop its control file on a clean exit; we kill it instead
-                            cleanup.push(cli.dir.join(format!("{}.aria2", tor.name)));
+                            let control = cli.dir.join(format!("{}.aria2", tor.name));
+                            // With a control file aria2 resumes from its record of finished
+                            // pieces. Without one, data already on disk (say from a direct
+                            // download) has to be hashed so it isn't fetched or clobbered again.
+                            let rehash = !control.exists()
+                                && outs.iter().any(|o| {
+                                    std::fs::metadata(cli.dir.join(o)).is_ok_and(|m| m.len() > 0)
+                                });
+                            cleanup.push(control);
                             let mut opts = vec![("dir".into(), dir_str(&cli.dir))];
                             if n < tor.files.len() {
                                 select.sort_unstable();
@@ -551,7 +594,9 @@ async fn plan_item(
                             for (idx, path) in index_out {
                                 opts.push(("index-out".into(), format!("{idx}={path}")));
                             }
-                            opts.push(("check-integrity".into(), "true".into()));
+                            if rehash {
+                                opts.push(("check-integrity".into(), "true".into()));
+                            }
                             if let Some(ck) = cookie {
                                 opts.push(("header".into(), format!("Cookie: {ck}")));
                             }

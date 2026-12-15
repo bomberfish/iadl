@@ -130,6 +130,15 @@ size changed since it was made, are fetched directly instead. Placeholder files
 that aria2 creates for unselected files are removed when the torrent finishes.
 By default `ia` stops when done; `--seed-ratio R` keeps seeding.
 
+That makes `-T` a hybrid: aria2 pulls pieces from the IA mirrors and from any
+peers at the same time.
+
+A stopped torrent download resumes from aria2's record of finished pieces
+(`<id>.aria2` next to the item folder). Only when files are already there
+without that record, such as from an earlier direct download, does aria2 hash
+them first. While a torrent download is unfinished, a direct download of the
+same item leaves its files alone and tells you to use `-T`.
+
 When you don't use `-T` on an item that has a torrent, `ia` prints a one-line
 hint. Turn it off with `--no-hints` or `IA_NO_HINTS=1`.
 
@@ -188,6 +197,11 @@ which can take several minutes for a very large file on a slow disk. The bar
 shows `md5 check NN%` while this runs. Ctrl-C there skips the check: the file
 is complete on disk, so `ia` marks it done instead of checking it all over
 again on the next run.
+
+aria2 answers `ia`'s status requests from the same loop that reads the disk,
+so when the disk is slow or busy (another program extracting archives on the
+same USB drive, say) it can go quiet. The total line then shows `waiting on
+disk 12s` instead of freezing.
 
 While `ia` runs, typed keys are not echoed, so they can't break up the
 display; anything typed is discarded on exit.
