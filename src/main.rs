@@ -3,6 +3,7 @@
 mod aria;
 mod auth;
 mod cli;
+mod config;
 mod meta;
 mod picker;
 mod plan;
@@ -21,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use clap::{CommandFactory, Parser};
+use clap::CommandFactory;
 use console::style;
 use indicatif::HumanBytes;
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue};
@@ -49,7 +50,7 @@ impl std::error::Error for Exit {}
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = config::parse();
     let color = match cli.color {
         ColorWhen::Always => Some(true),
         ColorWhen::Never => Some(false),
@@ -465,7 +466,7 @@ async fn plan_item(
             "{}",
             ui::warn(&format!(
                 "{held} file{} of {} belong to an unfinished torrent download ({}); \
-                 run with -T to resume, or --overwrite to start over. Skipping {}.",
+                 run without --no-torrent to resume, or --overwrite to start over. Skipping {}.",
                 if held == 1 { "" } else { "s" },
                 item.id,
                 torrent_ctl.display(),
@@ -628,15 +629,6 @@ async fn plan_item(
         }
     } else {
         http = todo.clone();
-        if tfile.is_some() && !cli.no_hints && !cli.quiet && !http.is_empty() {
-            eprintln!(
-                "{}",
-                ui::hint(&format!(
-                    "{} has a torrent; -T fetches over BitTorrent with IA web seeds (--no-hints to silence)",
-                    item.id
-                ))
-            );
-        }
     }
 
     // ---- direct part

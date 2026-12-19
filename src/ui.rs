@@ -37,10 +37,6 @@ macro_rules! info {
     };
 }
 
-pub fn hint(msg: &str) -> String {
-    format!("{} {msg}", console::style("hint:").cyan().bold())
-}
-
 pub fn warn(msg: &str) -> String {
     format!("{} {msg}", console::style("warning:").yellow().bold())
 }

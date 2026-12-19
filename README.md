@@ -8,14 +8,15 @@ copy at an alternate location such as `dnNNNNNN.ca.archive.org`, and
 API which nodes are up, alternates included, and has
 [aria2c](https://aria2.github.io/) pull from all of them at once, with
 16 connections per node per file and several files in parallel. That's about
-twice as fast as a single node at 8 connections (see [Speed](#speed)). Items with a torrent can come over BitTorrent instead,
-with live IA nodes as web seeds alongside the swarm.
+twice as fast as a single node at 8 connections (see [Speed](#speed)). Items
+with a torrent come over BitTorrent by default, with live IA nodes as web seeds
+alongside the swarm.
 
 ```
 ia https://archive.org/details/some-item                 # pick files in a TUI
 ia https://archive.org/download/some-item/disc1.iso      # just that file
 ia -a -f flac some-item -d ~/music                       # every FLAC, no questions
-ia -T -g '*.iso' some-item                               # over BitTorrent
+ia --no-torrent -g '*.iso' some-item                     # direct, no BitTorrent
 ```
 
 ## Install
@@ -120,8 +121,10 @@ connections.
 
 ## BitTorrent
 
-`-T` (or `t` in the picker) fetches the item's `_archive.torrent` and downloads
-only the selected files through it. IA's torrents carry web seeds baked in
+When an item has a torrent, `ia` fetches its `_archive.torrent` and downloads
+the selected files through it. `--no-torrent` (or `t` in the picker, or
+`torrent = false` in the [config file](#config-file)) downloads straight from
+the storage nodes instead; `-T` turns torrents back on over either. IA's torrents carry web seeds baked in
 when the torrent was made, and those often point at dead hosts. aria2 then
 sits on them forever, so `ia` replaces them with the item's current nodes. This
 is safe: the info-hash covers only the `info` dict, and `ia` checks that the
@@ -130,17 +133,14 @@ size changed since it was made, are fetched directly instead. Placeholder files
 that aria2 creates for unselected files are removed when the torrent finishes.
 By default `ia` stops when done; `--seed-ratio R` keeps seeding.
 
-That makes `-T` a hybrid: aria2 pulls pieces from the IA mirrors and from any
+That makes torrent mode a hybrid: aria2 pulls pieces from the IA mirrors and from any
 peers at the same time.
 
 A stopped torrent download resumes from aria2's record of finished pieces
 (`<id>.aria2` next to the item folder). Only when files are already there
 without that record, such as from an earlier direct download, does aria2 hash
 them first. While a torrent download is unfinished, a direct download of the
-same item leaves its files alone and tells you to use `-T`.
-
-When you don't use `-T` on an item that has a torrent, `ia` prints a one-line
-hint. Turn it off with `--no-hints` or `IA_NO_HINTS=1`.
+same item (`--no-torrent`) leaves its files alone and says why.
 
 ## Scripting
 
@@ -166,11 +166,35 @@ hint. Turn it off with `--no-hints` or `IA_NO_HINTS=1`.
 - Raw aria2 options: `--aria2-opt=--max-overall-download-limit=20M`, or
   anything after a bare `--`.
 - These env vars stand in for flags: `IA_DIR`, `IA_CONNECTIONS`, `IA_JOBS`,
-  `IA_NODES`, `IA_TORRENT`, `IA_NO_HINTS`, `IA_PROGRESS`, `IA_COOKIE`,
-  `IA_ARIA2C`.
+  `IA_NODES`, `IA_NO_ALTERNATES`, `IA_TORRENT`, `IA_PROGRESS`,
+  `IA_SUMMARY_INTERVAL`, `IA_COOKIE`, `IA_ARIA2C`. On/off ones take `1`/`0`,
+  `true`/`false`, `yes`/`no` or `on`/`off`.
 
 Exit status: `0` ok, `1` error, `2` usage, `3` some downloads failed,
 `4` nothing selected, `130` interrupted.
+
+## Config file
+
+Defaults for any long option can go in `~/.config/iadl/config.toml`
+(`$XDG_CONFIG_HOME/iadl/config.toml` if that's set). Keys are option names
+without the dashes; `split-size` and `split_size` both work:
+
+```toml
+torrent = false            # direct downloads unless -T
+dir = "~/Downloads/ia"
+jobs = 6
+nodes = "fastest"
+aria2-opt = ["--max-overall-download-limit=40M"]
+```
+
+Flags on the command line win over environment variables, which win over the
+file. A list (`aria2-opt`, `node`) set on the command line replaces the file's
+list rather than adding to it. Options that pick files or change what a run
+does (`all`, `glob`, `exclude`, `format`, `source`, `interactive`,
+`overwrite`, `list`, `dry-run`) can't go in the file, since they'd silently
+apply to every run. Unknown keys and bad values are errors that name the file.
+`--config PATH` (or `IADL_CONFIG`) reads another file, and `--no-config`
+ignores it.
 
 ## Restricted items
 

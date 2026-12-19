@@ -21,6 +21,11 @@ LAYOUT:
   --no-item-dir). Existing files of the right size are skipped; partial files
   with a .aria2 control file are resumed.
 
+CONFIG:
+  Defaults for long options can go in ~/.config/iadl/config.toml, keyed by
+  option name (torrent = false, jobs = 6, dir = '~/Downloads'). Command-line
+  flags win over env vars, which win over the file.
+
 EXIT STATUS:
   0 ok, 1 error, 2 usage, 3 some downloads failed, 4 nothing selected,
   130 interrupted
@@ -29,7 +34,7 @@ EXAMPLES:
   ia https://archive.org/details/some-item
   ia -a -f mp3 some-item -d ~/music
   ia -l some-item | awk -F'\\t' '$1 > 1e9 {print $4}' | ia -
-  ia -T -g '*.iso' some-item
+  ia --no-torrent -g '*.iso' some-item
   ia -n some-item -a > list.txt && aria2c -i list.txt
   ia some-item -a -- --max-overall-download-limit=20M";
 
@@ -136,7 +141,7 @@ pub struct Cli {
     pub all_nodes: bool,
 
     /// Only use the main storage nodes, not alternate locations like *.ca.archive.org
-    #[arg(long, env = "IA_NO_ALTERNATES", help_heading = "Transfer")]
+    #[arg(long, env = "IA_NO_ALTERNATES", value_parser = clap::builder::FalseyValueParser::new(), help_heading = "Transfer")]
     pub no_alternates: bool,
 
     /// Use this storage host instead of asking the metadata API (repeatable)
@@ -172,16 +177,27 @@ pub struct Cli {
     pub max_tries: u32,
 
     // --------------------------------------------------------------- torrent
-    /// Download over BitTorrent (with IA web seeds) where the item has a torrent
-    #[arg(short = 'T', long, env = "IA_TORRENT", help_heading = "Torrent")]
+    /// Download over BitTorrent (with IA web seeds) where the item has a torrent.
+    /// This is the default; the flag is kept for scripts and to override --no-torrent
+    #[arg(
+        short = 'T',
+        long,
+        env = "IA_TORRENT", value_parser = clap::builder::FalseyValueParser::new(),
+        overrides_with = "no_torrent",
+        help_heading = "Torrent"
+    )]
     pub torrent: bool,
+
+    /// Download straight from the storage nodes, never over BitTorrent
+    #[arg(long, overrides_with = "torrent", help_heading = "Torrent")]
+    pub no_torrent: bool,
 
     /// Keep seeding until this share ratio is reached (default: stop when done)
     #[arg(long, value_name = "RATIO", help_heading = "Torrent")]
     pub seed_ratio: Option<f64>,
 
-    /// Don't mention that a torrent is available
-    #[arg(long, env = "IA_NO_HINTS", help_heading = "Torrent")]
+    /// Accepted for compatibility; there are no hints left to silence
+    #[arg(long, env = "IA_NO_HINTS", value_parser = clap::builder::FalseyValueParser::new(), hide = true)]
     pub no_hints: bool,
 
     // ------------------------------------------------------------------ auth
@@ -233,6 +249,21 @@ pub struct Cli {
     /// Print a shell completion script and exit
     #[arg(long, value_enum, value_name = "SHELL", help_heading = "Scripting")]
     pub completions: Option<clap_complete::Shell>,
+
+    // ---------------------------------------------------------------- config
+    /// Config file with defaults for long options
+    /// [default: $XDG_CONFIG_HOME/iadl/config.toml or ~/.config/iadl/config.toml]
+    #[arg(
+        long,
+        env = "IADL_CONFIG",
+        value_name = "PATH",
+        help_heading = "Config"
+    )]
+    pub config: Option<PathBuf>,
+
+    /// Ignore the config file
+    #[arg(long, help_heading = "Config")]
+    pub no_config: bool,
 
     // ----------------------------------------------------------------- aria2
     /// aria2c binary
