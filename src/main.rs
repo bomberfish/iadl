@@ -29,7 +29,7 @@ use reqwest::header::{COOKIE, HeaderMap, HeaderValue};
 
 use crate::cli::{Cli, ColorWhen, NodeMode, ProgressMode};
 use crate::meta::{IaFile, Item};
-use crate::plan::{Job, Kind, dir_str};
+use crate::plan::{Job, Kind, dir_str, local_path};
 use crate::target::Target;
 use crate::torrent::Torrent;
 
@@ -99,7 +99,7 @@ async fn run(cli: Cli) -> Result<u8> {
             if !DOWNLOADING.load(Ordering::SeqCst) {
                 tty::restore();
                 if std::io::stderr().is_terminal() {
-                    eprint!("\r\x1b[2K");
+                    let _ = console::Term::stderr().clear_line();
                 }
                 eprintln!("{}", style("interrupted").yellow());
                 std::process::exit(130);
@@ -122,8 +122,13 @@ async fn run(cli: Cli) -> Result<u8> {
     if need_aria {
         which::which(&cli.aria2c).with_context(|| {
             format!(
-                "{} not found; install aria2 (e.g. brew install aria2) or pass --aria2c",
-                cli.aria2c.display()
+                "{} not found; install aria2 (e.g. {}) or pass --aria2c",
+                cli.aria2c.display(),
+                if cfg!(windows) {
+                    "winget install aria2.aria2"
+                } else {
+                    "brew install aria2"
+                }
             )
         })?;
     }
@@ -396,6 +401,7 @@ async fn plan_item(
 ) -> Result<(Vec<Job>, usize)> {
     let item = &c.item;
     let out_for = |name: &str| -> String {
+        let name = &local_path(name);
         if c.loose {
             name.rsplit('/').next().unwrap_or(name).to_string()
         } else if cli.no_item_dir {

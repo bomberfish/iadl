@@ -21,10 +21,19 @@ ia --no-torrent -g '*.iso' some-item                     # direct, no BitTorrent
 
 ## Install
 
+Download a binary for Linux, macOS or Windows from the
+[releases page](https://github.com/bomberfish/iadl/releases) and put `ia` on
+your `PATH`, or build it with `cargo install --path .`.
+
+Either way you also need aria2:
+
 ```
-brew install aria2        # or your distro's aria2 package
-cargo install --path .
+brew install aria2             # macOS, or your distro's aria2 package
+winget install aria2.aria2     # Windows
 ```
+
+The macOS binaries aren't notarized. If macOS blocks a downloaded one, run
+`xattr -d com.apple.quarantine ia`.
 
 ## Targets
 
@@ -74,6 +83,8 @@ flag can be repeated:
 - A single file from a download link goes to `DIR/<basename>`.
 - Anything picked from an item goes to `DIR/<id>/<path>`, or `DIR/<path>` with
   `--no-item-dir`. This matches the torrent layout.
+- On Windows, characters that filenames can't contain (`" * : < > ? \ |`) are
+  %-encoded, the same way aria2 does it for torrents.
 - Files that already exist at the expected size are skipped. `--overwrite`
   deletes them (and any `.aria2` control file) and fetches them again.
   Partial downloads with a `.aria2` control file resume, including after

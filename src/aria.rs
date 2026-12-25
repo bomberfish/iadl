@@ -196,8 +196,8 @@ impl Backend {
             .local_addr()?
             .port();
         let token = format!("{:032x}", rand::random::<u128>());
-        let mut child = Command::new(bin)
-            .args(global)
+        let mut cmd = Command::new(bin);
+        cmd.args(global)
             .args([
                 "--enable-rpc=true",
                 "--rpc-listen-all=false",
@@ -211,9 +211,13 @@ impl Backend {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            // own process group: ^C comes to us, and we shut aria2 down cleanly
-            .process_group(0)
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        // own process group: ^C comes to us, and we shut aria2 down cleanly
+        #[cfg(unix)]
+        cmd.process_group(0);
+        #[cfg(windows)]
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
+        let mut child = cmd
             .spawn()
             .with_context(|| format!("couldn't run {}", bin.display()))?;
 

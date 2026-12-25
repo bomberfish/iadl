@@ -95,3 +95,38 @@ pub fn input_file(jobs: &[Job], torrent_path: impl Fn(usize) -> Option<String>) 
 pub fn dir_str(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
+
+/// An item path as it's stored on disk. Windows doesn't allow some characters
+/// that archive.org does, so they're %-encoded there.
+pub fn local_path(name: &str) -> String {
+    if cfg!(windows) {
+        escape_windows(name)
+    } else {
+        name.to_string()
+    }
+}
+
+/// The same encoding aria2 uses for torrent paths on Windows, so a file has
+/// one name however it's downloaded. '/' stays, as the separator.
+fn escape_windows(name: &str) -> String {
+    let mut s = String::with_capacity(name.len());
+    for c in name.chars() {
+        if c.is_ascii_control() || "\"*:<>?\\|".contains(c) {
+            let _ = write!(s, "%{:02X}", c as u32);
+        } else {
+            s.push(c);
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_names() {
+        assert_eq!(escape_windows("disc 1/a: b?.flac"), "disc 1/a%3A b%3F.flac");
+        assert_eq!(escape_windows("..\\x\t|é"), "..%5Cx%09%7Cé");
+    }
+}

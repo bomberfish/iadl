@@ -202,7 +202,10 @@ fn scalar(key: &str, v: &toml::Value) -> Result<String, String> {
 
 /// `~/Downloads` in a config file means the home directory, as in a shell.
 fn expand_tilde(s: &str) -> String {
-    match (s.strip_prefix("~/"), dirs::home_dir()) {
+    let rest = s
+        .strip_prefix("~/")
+        .or_else(|| s.strip_prefix("~\\").filter(|_| cfg!(windows)));
+    match (rest, dirs::home_dir()) {
         (Some(rest), Some(h)) => h.join(rest).to_string_lossy().into_owned(),
         _ if s == "~" => dirs::home_dir().map_or(s.into(), |h| h.to_string_lossy().into_owned()),
         _ => s.into(),

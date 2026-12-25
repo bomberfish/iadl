@@ -4,6 +4,8 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_bencode::value::Value;
 
+use crate::plan::local_path;
+
 #[derive(Deserialize)]
 struct Meta {
     info: Info,
@@ -66,11 +68,11 @@ impl Torrent {
 
     /// Where aria2 puts file `idx` relative to the download dir, by default.
     pub fn default_out(&self, idx: usize) -> String {
-        if self.multi {
+        local_path(&if self.multi {
             format!("{}/{}", self.name, self.files[idx - 1].0)
         } else {
             self.name.clone()
-        }
+        })
     }
 }
 

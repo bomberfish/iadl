@@ -1004,7 +1004,7 @@ dependencies = [
 
 [[package]]
 name = "iadl"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1030,6 +1030,7 @@ dependencies = [
  "toml",
  "url",
  "which",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

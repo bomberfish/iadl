@@ -1,0 +1,136 @@
+# Pushing a tag like v1.2.3 builds every target and publishes a GitHub release.
+# Running it by hand builds the same archives without publishing anything.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: v
+        name: Read the version and check the tag against it
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "v$version" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME doesn't match version $version in Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        # `run` is how to start the binary on the build machine, as a smoke test
+        include:
+          # Linux: static musl binaries, so they run on any distro
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, zig: true, run: env }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, zig: true, run: qemu-aarch64 }
+          - { target: armv7-unknown-linux-musleabihf, os: ubuntu-latest, zig: true, run: qemu-arm }
+          - { target: arm-unknown-linux-musleabihf, os: ubuntu-latest, zig: true, run: qemu-arm }
+          - { target: i686-unknown-linux-musl, os: ubuntu-latest, zig: true, run: env }
+          - { target: riscv64gc-unknown-linux-musl, os: ubuntu-latest, zig: true, run: qemu-riscv64 }
+          - { target: aarch64-apple-darwin, os: macos-latest, run: env }
+          # cross-compiled from arm64; not run, since Rosetta may be missing
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, nasm: true, run: env }
+          - { target: i686-pc-windows-msvc, os: windows-latest, nasm: true, run: env }
+          - { target: aarch64-pc-windows-msvc, os: windows-11-arm, run: env }
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      NAME: iadl-v${{ needs.version.outputs.version }}-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "$TARGET"
+
+      - name: Install zig, cargo-zigbuild and qemu
+        if: matrix.zig
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install ziglang==0.17.1 cargo-zigbuild==0.25.1
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+          sudo apt-get update
+          sudo apt-get install -y qemu-user
+      - name: Install NASM (for aws-lc)
+        if: matrix.nasm
+        run: |
+          choco install nasm -y --no-progress
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+      - name: Link the C runtime statically
+        if: runner.os == 'Windows'
+        run: echo 'RUSTFLAGS=-C target-feature=+crt-static' >> "$GITHUB_ENV"
+
+      - name: Build
+        run: cargo ${{ matrix.zig && 'zigbuild' || 'build' }} --release --locked --target "$TARGET"
+
+      - name: Smoke test
+        if: matrix.run
+        run: |
+          bin=target/$TARGET/release/ia
+          ${{ matrix.run }} "$bin" --version
+          ${{ matrix.run }} "$bin" --help > /dev/null
+
+      - name: Package
+        run: |
+          mkdir -p "dist/$NAME"
+          cp README.md LICENSE "dist/$NAME/"
+          cd dist
+          if [[ $RUNNER_OS == Windows ]]; then
+            cp "../target/$TARGET/release/ia.exe" "$NAME/"
+            7z a "$NAME.zip" "$NAME"
+          else
+            cp "../target/$TARGET/release/ia" "$NAME/"
+            tar -czf "$NAME.tar.gz" "$NAME"
+          fi
+          rm -r "$NAME"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.NAME }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum iadl-* > SHA256SUMS
+          cat SHA256SUMS
+          pre=()
+          [[ $GITHUB_REF_NAME == *-* ]] && pre=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "iadl ${GITHUB_REF_NAME#v}" --generate-notes "${pre[@]}" ./*
